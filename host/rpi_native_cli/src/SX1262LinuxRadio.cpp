@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <cstdio>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -20,6 +22,9 @@
 namespace {
 constexpr uint16_t IRQ_TX_DONE = 0x0001;
 constexpr uint16_t IRQ_RX_DONE = 0x0002;
+constexpr uint16_t IRQ_PREAMBLE_DETECTED = 0x0004;
+constexpr uint16_t IRQ_HEADER_VALID = 0x0010;
+constexpr uint16_t IRQ_HEADER_ERR = 0x0020;
 constexpr uint16_t IRQ_CRC_ERR = 0x0040;
 constexpr uint16_t IRQ_TIMEOUT = 0x0200;
 constexpr uint16_t NUM_NOISE_FLOOR_SAMPLES = 64;
@@ -37,6 +42,10 @@ SX1262LinuxRadio::~SX1262LinuxRadio() {
   if (spi_fd >= 0) {
     close(spi_fd);
     spi_fd = -1;
+  }
+  if (busy_fd >= 0) {
+    close(busy_fd);
+    busy_fd = -1;
   }
 #endif
 }
@@ -57,6 +66,16 @@ int SX1262LinuxRadio::toSysfsPin(int pin) {
         std::ifstream base_file("/sys/class/gpio/" + name + "/base");
         int base = -1;
         if (!(base_file >> base)) continue;
+
+        // Prefer the SoC header pin controller (RPi 5: pinctrl-rp1, RPi 4/3: pinctrl-bcm*)
+        {
+          std::ifstream label_file("/sys/class/gpio/" + name + "/label");
+          std::string label;
+          if (label_file >> label && (label.rfind("pinctrl-", 0) == 0)) {
+            min_base = base;
+            break;
+          }
+        }
 
         if (base == 0) {
           min_base = 0;
@@ -161,6 +180,20 @@ void SX1262LinuxRadio::gpioWrite(int pin, int value) {
 int SX1262LinuxRadio::gpioRead(int pin) {
   if (pin < 0) return 0;
 
+#ifdef __linux__
+  // Keep the BUSY pin's sysfs fd open: it's polled on every SPI command.
+  if (pin == cfg.busy_pin) {
+    if (busy_fd < 0) {
+      busy_fd = ::open(gpioNodePath(pin, "value").c_str(), O_RDONLY);
+    }
+    if (busy_fd >= 0) {
+      char ch = '0';
+      if (::pread(busy_fd, &ch, 1, 0) == 1) return ch == '1' ? 1 : 0;
+      ::close(busy_fd);
+      busy_fd = -1;
+    }
+  }
+#endif
   std::ifstream v(gpioNodePath(pin, "value"));
   int out = 0;
   v >> out;
@@ -389,6 +422,8 @@ void SX1262LinuxRadio::sxClearDeviceErrors() {
 }
 
 void SX1262LinuxRadio::sxSetRxContinuous() {
+  // Explicit-header RX: always allow max payload (TX path sets it to the TX length).
+  sxSetPacketParams(255);
   uint8_t p[3] = {0xFF, 0xFF, 0xFF};
   spiCommand(0x82, p, 3);
   rx_mode = true;
@@ -516,10 +551,13 @@ void SX1262LinuxRadio::begin() {
   sxSetRfFrequency(cfg.frequency_hz);
   sxSetTxParams(cfg.tx_power_dbm);
   sxSetModulation();
-  sxSetPacketParams(0);
-  sxSetBufferBase(0x00, 0x80);
-  sxSetDioIrqMask(static_cast<uint16_t>(IRQ_TX_DONE | IRQ_RX_DONE | IRQ_CRC_ERR | IRQ_TIMEOUT));
+  sxSetPacketParams(255);
+  sxSetBufferBase(0x00, 0x00);
+  sxSetDioIrqMask(static_cast<uint16_t>(IRQ_TX_DONE | IRQ_RX_DONE | IRQ_CRC_ERR | IRQ_TIMEOUT |
+                                        IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID | IRQ_HEADER_ERR));
   sxClearIrq();
+  if (cfg.txen_pin >= 0) gpioWrite(cfg.txen_pin, 0);
+  if (cfg.rxen_pin >= 0) gpioWrite(cfg.rxen_pin, 1);
   sxSetRxContinuous();
 
   noise_threshold = DEFAULT_SAMPLING_THRESHOLD;
@@ -545,6 +583,12 @@ void SX1262LinuxRadio::debugClearDeviceErrors() {
 
 int SX1262LinuxRadio::recvRaw(uint8_t* bytes, int sz) {
   const uint16_t irq = sxGetIrq();
+  if (irq != 0 && irq != last_dbg_irq) {
+    last_dbg_irq = irq;
+    if (std::getenv("RPI_RADIO_DEBUG") != nullptr) {
+      std::printf("radio-irq: 0x%04X\n", irq);
+    }
+  }
   if ((irq & IRQ_RX_DONE) == 0) {
     // Keep ambient noise estimate alive while idling in RX mode.
     sxUpdateNoiseFloor(sxReadInstantRssi());
@@ -628,7 +672,31 @@ bool SX1262LinuxRadio::isInRecvMode() const {
 }
 
 bool SX1262LinuxRadio::isReceiving() {
-  return gpioRead(cfg.busy_pin) != 0;
+  // Listen-before-talk: BUSY pin only reflects SPI command state, not RF activity.
+  if (!isInRecvMode()) return false;
+  const uint16_t irq = sxGetIrq();
+  if ((irq & IRQ_RX_DONE) != 0) return true;  // packet waiting to be read
+  if ((irq & IRQ_HEADER_ERR) != 0) {
+    // False preamble / corrupted header: drop stale flags so we don't block TX forever.
+    sxClearIrq(static_cast<uint16_t>(IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID | IRQ_HEADER_ERR));
+    return false;
+  }
+  if ((irq & (IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID)) != 0) {
+    const auto now = std::chrono::steady_clock::now();
+    if (preamble_seen_at == std::chrono::steady_clock::time_point{}) {
+      preamble_seen_at = now;
+    } else if (now - preamble_seen_at > std::chrono::milliseconds(static_cast<int>(getEstAirtimeFor(255)) + 500)) {
+      // Preamble flag stuck longer than the longest possible packet: false detect, clear it.
+      sxClearIrq(static_cast<uint16_t>(IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID | IRQ_HEADER_ERR));
+      preamble_seen_at = {};
+      return false;
+    }
+    return true;
+  }
+  preamble_seen_at = {};
+  // Channel activity check: instantaneous RSSI clearly above the noise floor.
+  const float rssi = sxReadInstantRssi();
+  return rssi > noise_floor + static_cast<float>(noise_threshold);
 }
 
 void SX1262LinuxRadio::loop() {

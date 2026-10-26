@@ -154,6 +154,7 @@ bool envEnabled(const char* name, bool fallback) {
 }
 
 int main(int argc, char** argv) {
+  setvbuf(stdout, nullptr, _IOLBF, 0);  // line-buffered logs under systemd/journald
   preloadRoleConfigEnv();
 
   const bool env_radio_override =
@@ -263,7 +264,7 @@ int main(int argc, char** argv) {
       the_mesh.loop();
       sensors.loop();
       rtc_clock.tick();
-      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      std::this_thread::sleep_for(std::chrono::milliseconds(4));
     }
   } catch (const std::exception& ex) {
     std::cerr << "fatal: " << ex.what() << "\n";
