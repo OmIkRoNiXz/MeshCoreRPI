@@ -307,6 +307,30 @@ void SX1262LinuxRadio::sxSetDio2AsRfSwitchCtrl(bool enable) {
   spiCommand(0x9D, &p, 1);
 }
 
+void SX1262LinuxRadio::sxCalibrateImage(uint32_t freq_hz) {
+  // Image calibration band (SX1262 datasheet table 9-2).
+  uint8_t p[2] = {0xD7, 0xDB};  // 863-870 MHz default
+  const uint32_t mhz = freq_hz / 1000000u;
+  if (mhz >= 902 && mhz <= 928)      { p[0] = 0xE1; p[1] = 0xE9; }
+  else if (mhz >= 863 && mhz <= 870) { p[0] = 0xD7; p[1] = 0xDB; }
+  else if (mhz >= 779 && mhz <= 787) { p[0] = 0xC1; p[1] = 0xC5; }
+  else if (mhz >= 470 && mhz <= 510) { p[0] = 0x75; p[1] = 0x81; }
+  else if (mhz >= 430 && mhz <= 440) { p[0] = 0x6B; p[1] = 0x6F; }
+  spiCommand(0x98, p, 2);
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  waitBusyLow();
+}
+
+void SX1262LinuxRadio::sxSetRxBoostedGain(bool on) {
+  // Reg 0x08AC: 0x94 = power saving gain, 0x96 = boosted gain (~+2 dB sensitivity).
+  uint8_t p[3] = {0x08, 0xAC, static_cast<uint8_t>(on ? 0x96 : 0x94)};
+  spiCommand(0x0D, p, 3);
+  // Retain the boosted setting across warm starts (0x029F..0x02A1 per datasheet 9.6).
+  uint8_t r0[3] = {0x02, 0x9F, 0x01}; spiCommand(0x0D, r0, 3);
+  uint8_t r1[3] = {0x02, 0xA0, 0x08}; spiCommand(0x0D, r1, 3);
+  uint8_t r2[3] = {0x02, 0xA1, 0xAC}; spiCommand(0x0D, r2, 3);
+}
+
 void SX1262LinuxRadio::sxSetDio3AsTcxoCtrl(uint8_t voltage, uint32_t delay_us) {
   // delay is in units of 15.625us (= 1/64 ms). Convert microseconds -> units.
   const uint32_t units = std::min<uint32_t>(0xFFFFFFu, (delay_us * 64u + 999u) / 1000u);
@@ -542,6 +566,13 @@ void SX1262LinuxRadio::begin() {
   }
 
   sxSetRegulatorMode(0x01);
+  // Full calibration is mandatory after enabling the TCXO (reset-time calibration ran without it).
+  {
+    uint8_t calib = 0x7F;  // RC64k, RC13M, PLL, ADC pulse, ADC bulk N/P, image
+    spiCommand(0x89, &calib, 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    waitBusyLow();
+  }
   sxClearDeviceErrors();
 
   sxSetPacketTypeLora();
@@ -549,6 +580,8 @@ void SX1262LinuxRadio::begin() {
   sxSetDio2AsRfSwitchCtrl(cfg.use_dio2_rf_switch);
   sxSetPaConfig();
   sxSetRfFrequency(cfg.frequency_hz);
+  sxCalibrateImage(cfg.frequency_hz);
+  sxSetRxBoostedGain(true);
   sxSetTxParams(cfg.tx_power_dbm);
   sxSetModulation();
   sxSetPacketParams(255);

@@ -77,6 +77,8 @@ private:
   void sxSetPacketTypeLora();
   void sxSetSyncWord(uint16_t sync_word);
   void sxSetDio2AsRfSwitchCtrl(bool enable);
+  void sxCalibrateImage(uint32_t freq_hz);
+  void sxSetRxBoostedGain(bool on);
   void sxSetDio3AsTcxoCtrl(uint8_t voltage, uint32_t delay_us);
   void sxSetRfFrequency(int hz);
   void sxSetBufferBase(uint8_t tx_base, uint8_t rx_base);
