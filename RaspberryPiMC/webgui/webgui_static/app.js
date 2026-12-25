@@ -50,10 +50,11 @@ const app = {
 
 // ─── Leaflet map (init early – dashboard is default tab so div is visible) ──
 const mcMap = L.map('map', { zoomControl: true, closePopupOnClick: false }).setView([20, 0], 2);
-// Dark CartoDB tiles to match pyMC style
-L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+// OpenStreetMap tiles need no API key; styles.css darkens them (.mc-tiles).
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
   maxZoom: 19,
-  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OSM</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
+  className: 'mc-tiles',
+  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
 }).addTo(mcMap);
 const lineLayer   = L.layerGroup().addTo(mcMap);  // paths drawn below markers
 const markerLayer = L.layerGroup().addTo(mcMap);
@@ -89,8 +90,17 @@ function fmtUptime(secs) {
 function hasLoc(c) {
   return (
     Number.isFinite(c.lat) && Number.isFinite(c.lon) &&
+    Math.abs(c.lat) <= 90 && Math.abs(c.lon) <= 180 &&  // adverts may carry garbage
     (Math.abs(c.lat) > 0.0001 || Math.abs(c.lon) > 0.0001)
   );
+}
+
+// Replace an element's content only when it differs: rebuilding identical nodes
+// on every refresh loses clicks, text selection and hover.
+function setHtml(el, html) {
+  if (!el || el._mcHtml === html) return;
+  el._mcHtml = html;
+  el.innerHTML = html;
 }
 
 function rssiClass(rssi) {
@@ -215,7 +225,7 @@ function drawFooterSparkline(canvasId, values, strokeColor, fillColor) {
 
 function renderFooter(snap) {
   // WS status dot
-  const wsHealthy = app.wsConnected && Boolean(snap?.connected);
+  const wsHealthy = app.wsConnected && !_wsStale() && Boolean(snap?.connected);
   const dot = document.getElementById('ft-ws-dot');
   const lbl = document.getElementById('ft-ws-label');
   if (dot) dot.className = 'ft-ws-dot' + (wsHealthy ? ' live' : '');
@@ -469,16 +479,16 @@ function renderCombinedLog() {
   if (entries.length > maxVisible) entries = entries.slice(entries.length - maxVisible);
 
   if (!entries.length) {
-    out.innerHTML = '<div class="rxlog-line">No matching log entries.</div>';
+    setHtml(out, '<div class="rxlog-line">No matching log entries.</div>');
     return;
   }
 
-  out.innerHTML = entries.map(en => {
+  setHtml(out, entries.map(en => {
     const tagRoute = en.routeKey ? `<span class="combined-tag">${_esc(_routeLabel(en.routeKey))}</span>` : '';
     const tagPayload = en.payloadKey ? `<span class="combined-tag">${_esc(_payloadLabel(en.payloadKey))}</span>` : '';
     const cls = en.cls ? `rxlog-line ${en.cls}` : 'rxlog-line';
     return `<div class="${cls}">${tagRoute}${tagPayload}${_esc(en.text)}</div>`;
-  }).join('');
+  }).join(''));
 
   adjustLogBoxSize();
 }
@@ -661,13 +671,13 @@ function renderStatCards(snap) {
       { label: 'Frequency',  value: freqMhz },
     ];
 
-  document.getElementById('stat-grid').innerHTML = cards
+  setHtml(document.getElementById('stat-grid'), cards
     .map(c => `<div class="stat-card${c.cls ? ' ' + c.cls : ''}">
       <div class="sc-label">${c.label}</div>
-      <div class="sc-value">${c.value}</div>
-      ${c.sub ? `<div class="sc-sub">${c.sub}</div>` : ''}
+      <div class="sc-value">${_esc(String(c.value))}</div>
+      ${c.sub ? `<div class="sc-sub">${_esc(c.sub)}</div>` : ''}
     </div>`)
-    .join('');
+    .join(''));
 }
 
 // ─── Map Update ──────────────────────────────────────
@@ -683,86 +693,100 @@ function pingMarker(pubkeyOrPrefix) {
   setTimeout(() => icon.classList.remove('mc-ping'), 1400);
 }
 
-function updateMap(snap) {
-  let popupKeyToRestore = null;
-  markerLayer.eachLayer(layer => {
-    if (typeof layer.isPopupOpen === 'function' && layer.isPopupOpen() && layer._mcPopupKey) {
-      popupKeyToRestore = layer._mcPopupKey;
-    }
-  });
+// Markers are kept between updates and touched only when their data changes, so
+// open popups, hover and ping animations survive the 2.5 s state refresh.
+const mapNodes = {};  // key -> { sig, marker, line }
 
-  markerLayer.clearLayers();
-  lineLayer.clearLayers();
-  Object.keys(markerByPubkey).forEach(k => delete markerByPubkey[k]);
+function _syncMapNode(key, sig, build) {
+  const old = mapNodes[key];
+  if (old && old.sig === sig) return;
+  const n = build();
+  if (old) {
+    old.marker.setLatLng(n.latlng);
+    if (old.iconKey !== n.iconKey) old.marker.setIcon(n.icon);
+    old.marker.setPopupContent(n.popup);
+    if (old.line) lineLayer.removeLayer(old.line);
+  }
+  const marker = old ? old.marker : L.marker(n.latlng, { icon: n.icon, zIndexOffset: n.z || 0 })
+    .bindPopup(n.popup, { autoClose: false, closeOnClick: false })
+    .addTo(markerLayer);
+  const line = n.line ? L.polyline(n.line.pts, n.line.opts).addTo(lineLayer) : null;
+  mapNodes[key] = { sig, marker, line, iconKey: n.iconKey };
+}
+
+function updateMap(snap) {
+  const seen = new Set();
   const bounds = [];
 
-  // Self node — lower threshold so even ~10m GPS drift shows
   const si = snap.self_info || {};
   const selfLat = si.adv_lat, selfLon = si.adv_lon;
-  const selfOnMap = Number.isFinite(selfLat) && Number.isFinite(selfLon) &&
-                    (Math.abs(selfLat) > 0.0001 || Math.abs(selfLon) > 0.0001);
+  const selfOnMap = hasLoc({ lat: selfLat, lon: selfLon });
   if (selfOnMap) {
-    const m = L.marker([selfLat, selfLon], { icon: markerIconForKind(null, true), zIndexOffset: 100 });
-    m._mcPopupKey = '__self__';
-    m.bindPopup(
-      `<div style="min-width:160px"><b>${si.name || 'This Node'}</b><br>` +
-      `<span style="color:#58a6ff">Self (${snap.role || 'unknown'})</span><br>` +
-      `${selfLat.toFixed(5)}, ${selfLon.toFixed(5)}</div>`,
-      { autoClose: false, closeOnClick: false }
-    );
-    m.addTo(markerLayer);
-    if (popupKeyToRestore === '__self__') {
-      m.openPopup();
-    }
+    seen.add('__self__');
     bounds.push([selfLat, selfLon]);
+    _syncMapNode('__self__', JSON.stringify([selfLat, selfLon, si.name, snap.role]), () => ({
+      latlng: [selfLat, selfLon], icon: markerIconForKind(null, true), iconKey: 'self', z: 100,
+      popup: `<div style="min-width:160px"><b>${_esc(si.name || 'This Node')}</b><br>` +
+        `<span style="color:#58a6ff">Self (${_esc(snap.role || 'unknown')})</span><br>` +
+        `${selfLat.toFixed(5)}, ${selfLon.toFixed(5)}</div>`,
+    }));
   }
 
-  // Contacts / neighbors with location
   let onMap = 0;
-  const kindCounts = { 1: 0, 2: 0, 3: 0, 4: 0 };
+  let badLoc = 0;
   for (const c of (snap.contacts || [])) {
-    const k = c.kind || 1;
-    kindCounts[k] = (kindCounts[k] || 0) + 1;
-
-    if (!hasLoc(c)) continue;
+    if (!hasLoc(c)) {
+      if (Math.abs(c.lat) > 90 || Math.abs(c.lon) > 180) badLoc++;
+      continue;
+    }
     onMap++;
-    const m = L.marker([c.lat, c.lon], { icon: markerIconForKind(k, false) });
-    m._mcPopupKey = c.pubkey;
-    const hops = c.out_path_len;
-    const hopStr = (hops === 0 || hops === null || hops === undefined)
-      ? 'Direct' : (hops < 255 ? `${hops} hop${hops !== 1 ? 's' : ''}` : '–');
-    const snrStr = c.snr != null ? ` · SNR ${c.snr} dB` : '';
-    m.bindPopup(
-      `<div style="min-width:160px"><b>${c.name || c.pubkey.slice(0, 12)}</b><br>` +
-      `<span style="color:#2ecc71">${contactKindStr(c.kind, snap.role)}</span> · ${hopStr}${snrStr}<br>` +
-      `${c.lat.toFixed(5)}, ${c.lon.toFixed(5)}<br>` +
-      `Last: ${fmtTime(c.last_advert_timestamp)}<br>` +
-      `<small style="color:#7a8fc7">${c.pubkey.slice(0,16)}…</small></div>`,
-      { autoClose: false, closeOnClick: false }
-    );
-    m.addTo(markerLayer);
-    markerByPubkey[c.pubkey] = m;
-    if (popupKeyToRestore && popupKeyToRestore === c.pubkey) {
-      m.openPopup();
-    }
+    seen.add(c.pubkey);
     bounds.push([c.lat, c.lon]);
-
-    // Draw path polyline from self to contact (only when we know self pos)
-    if (selfOnMap) {
-      const hopsN = (hops === null || hops === undefined) ? 255 : hops;
-      let lineOpts;
-      if (hopsN === 0)      lineOpts = { color: '#00ff88', weight: 2.5, opacity: 0.8 };
-      else if (hopsN <= 2)  lineOpts = { color: '#58a6ff', weight: 2.0, opacity: 0.7, dashArray: '6,4' };
-      else if (hopsN < 255) lineOpts = { color: '#f4c430', weight: 1.5, opacity: 0.6, dashArray: '4,6' };
-      if (lineOpts) {
-        L.polyline([[selfLat, selfLon], [c.lat, c.lon]], lineOpts).addTo(lineLayer);
+    const k = c.kind || 1;
+    const hops = c.out_path_len;
+    const sig = JSON.stringify([c.lat, c.lon, k, c.name, hops, c.snr, c.last_advert_timestamp,
+      snap.role, selfOnMap ? [selfLat, selfLon] : null]);
+    _syncMapNode(c.pubkey, sig, () => {
+      const hopStr = (hops === 0 || hops === null || hops === undefined)
+        ? 'Direct' : (hops < 255 ? `${hops} hop${hops !== 1 ? 's' : ''}` : '–');
+      const snrStr = c.snr != null ? ` · SNR ${c.snr} dB` : '';
+      let line = null;
+      if (selfOnMap) {
+        const hopsN = (hops === null || hops === undefined) ? 255 : hops;
+        let opts;
+        if (hopsN === 0)      opts = { color: '#00ff88', weight: 2.5, opacity: 0.8 };
+        else if (hopsN <= 2)  opts = { color: '#58a6ff', weight: 2.0, opacity: 0.7, dashArray: '6,4' };
+        else if (hopsN < 255) opts = { color: '#f4c430', weight: 1.5, opacity: 0.6, dashArray: '4,6' };
+        if (opts) line = { pts: [[selfLat, selfLon], [c.lat, c.lon]], opts };
       }
+      return {
+        latlng: [c.lat, c.lon], icon: markerIconForKind(k, false), iconKey: String(k), line,
+        popup: `<div style="min-width:160px"><b>${_esc(c.name || c.pubkey.slice(0, 12))}</b><br>` +
+          `<span style="color:#2ecc71">${contactKindStr(c.kind, snap.role)}</span> · ${hopStr}${snrStr}<br>` +
+          `${c.lat.toFixed(5)}, ${c.lon.toFixed(5)}<br>` +
+          `Last: ${fmtTime(c.last_advert_timestamp)}<br>` +
+          `<small style="color:#7a8fc7">${c.pubkey.slice(0,16)}…</small></div>`,
+      };
+    });
+  }
+
+  for (const key of Object.keys(mapNodes)) {
+    if (seen.has(key)) {
+      if (key !== '__self__') markerByPubkey[key] = mapNodes[key].marker;
+      continue;
     }
+    markerLayer.removeLayer(mapNodes[key].marker);
+    if (mapNodes[key].line) lineLayer.removeLayer(mapNodes[key].line);
+    delete mapNodes[key];
+    delete markerByPubkey[key];
   }
 
   const total = (snap.contacts || []).length;
   const countEl = document.getElementById('map-count');
-  if (countEl) countEl.textContent = `${total} node${total !== 1 ? 's' : ''}, ${onMap} on map`;
+  if (countEl) {
+    countEl.textContent = `${total} node${total !== 1 ? 's' : ''}, ${onMap} on map` +
+      (badLoc ? `, ${badLoc} with invalid position` : '');
+  }
 
   if (!app.mapFitted && bounds.length >= 2) {
     mcMap.fitBounds(bounds, { padding: [40, 40], maxZoom: 13 });
@@ -1112,7 +1136,7 @@ function renderContacts(snap, filter = '') {
         : '';
       const removeBtn = `<button class="btn-sm btn-err" onclick="removeContact('${c.pubkey}')">Delete</button>`;
       return `<tr>
-        <td>${c.name || '–'}</td>
+        <td>${_esc(c.name || '–')}</td>
         <td title="${c.pubkey}" style="font-family:monospace;font-size:11px">${c.pubkey.slice(0, 16)}…</td>
         <td>${loc}</td>
         <td>${snrStr}</td>
@@ -1127,7 +1151,7 @@ function renderContacts(snap, filter = '') {
     const tbody = document.getElementById(`contacts-body-${kind}`);
     const count = document.getElementById(`contacts-count-${kind}`);
     if (count) count.textContent = String((byKind[kind] || []).length);
-    if (tbody) tbody.innerHTML = renderRows(byKind[kind] || []);
+    setHtml(tbody, renderRows(byKind[kind] || []));
   });
 }
 
@@ -1167,7 +1191,7 @@ function renderEvents(events) {
   if (!list) return;
   const recent = [...events].reverse().slice(0, 50);
   if (!recent.length) {
-    list.innerHTML = '<li style="color:var(--muted);padding:8px 0">No events yet…</li>';
+    setHtml(list, '<li style="color:var(--muted);padding:8px 0">No events yet…</li>');
     return;
   }
   const contacts = app.snap?.contacts || [];
@@ -1206,13 +1230,13 @@ function renderEvents(events) {
           .map(([k,v]) => `${k}:${v}`).join(' ').slice(0, 60);
     }
   };
-  list.innerHTML = recent.map(e =>
+  setHtml(list, recent.map(e =>
     `<li>
       <span class="ev-type">${e.type}</span>
-      <span class="ev-detail" style="color:var(--muted);font-size:11px">${evSummary(e)}</span>
+      <span class="ev-detail" style="color:var(--muted);font-size:11px">${_esc(evSummary(e))}</span>
       <span class="ev-ts">${fmtTime(e.ts)}</span>
     </li>`
-  ).join('');
+  ).join(''));
 }
 
 // ─── Log Table ───────────────────────────────────────
@@ -1928,12 +1952,9 @@ function renderRegionList(regions) {
 // If snap.history is empty or absent the accumulated history is unchanged.
 function _mergeHistory(snap) {
   const h = snap?.history;
-  // If the incoming snapshot has no history payload, reset the accumulated
-  // client-side history to avoid retaining older points across reconnects.
-  if (!h || !h.ts || !h.ts.length) {
-    app.history = {};
-    return;
-  }
+  // Event-driven snapshots carry no history; keep what has been accumulated.
+  // Reconnects and stats resets clear it through _resetFrontendStatistics().
+  if (!h || !h.ts || !h.ts.length) return;
   if (!app.history.ts || !app.history.ts.length) {
     // First delivery or reset — replace wholesale
     app.history = {};
@@ -2702,6 +2723,9 @@ function _handleRealtimeEvent(msg) {
   if (!msg || typeof msg !== 'object') return;
   _recordWsLatencyFromEvent(msg);
   if (msg.type === 'state' && msg.payload) {
+    // Merge now: only the newest snapshot of a frame is rendered, and none while
+    // the tab is hidden, so history left to renderAll() would be lost.
+    _mergeHistory(msg.payload);
     _scheduleRenderAll(msg.payload);
     return;
   }
@@ -2781,12 +2805,32 @@ function initPaneResizers() {
   });
 }
 
+// The server sends state every 2.5 s, so a long silence means a dead link (laptop
+// sleep, Wi-Fi change) that the browser may not report for minutes.
+const WS_STALE_MS = 15000;
+
+function _wsStale() {
+  return Boolean(app.ws) && (Date.now() - Math.max(app.wsLastMsgAt, app.wsStartedAt || 0)) > WS_STALE_MS;
+}
+
+function _wsWatchdog() {
+  if (!_wsStale()) return;
+  const dead = app.ws;
+  dead.onopen = dead.onmessage = dead.onerror = dead.onclose = null;
+  try { dead.close(); } catch (_) {}
+  app.ws = null;
+  app.wsConnected = false;
+  clearTimeout(app.wsRetryTimer);
+  connectWebSocket();
+}
+
 function connectWebSocket() {
   if (app.ws && (app.ws.readyState === WebSocket.OPEN || app.ws.readyState === WebSocket.CONNECTING)) return;
   const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
   const url = `${proto}://${window.location.host}/ws`;
   const ws = new WebSocket(url);
   app.ws = ws;
+  app.wsStartedAt = Date.now();
 
   ws.onopen = () => {
     app.wsConnected = true;
@@ -2848,7 +2892,8 @@ function connectWebSocket() {
     }
   }, 1000);
 
-  setInterval(updateWsStatusPanel, 1000);
+  setInterval(() => { _wsWatchdog(); updateWsStatusPanel(); }, 1000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) _wsWatchdog(); });
 
   connectWebSocket();
 })();
