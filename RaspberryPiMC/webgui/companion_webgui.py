@@ -789,6 +789,15 @@ class MessageStore:
         }
 
 
+def _host_cpu_mem() -> tuple[float, float]:
+    """CPU load since the previous call and RAM use, in percent (0 without psutil)."""
+    try:
+        import psutil
+        return float(psutil.cpu_percent(interval=None)), float(psutil.virtual_memory().percent)
+    except Exception:
+        return 0.0, 0.0
+
+
 class EventBus:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -854,6 +863,7 @@ class CompanionClient:
         core = self.state.stats.get("core", {})
         if not (radio or packets or core):
             return
+        cpu, mem = _host_cpu_mem()
         self.state.add_history_sample(
             {
                 "ts": int(now),
@@ -864,8 +874,8 @@ class CompanionClient:
                 "rssi": float(radio.get("last_rssi", 0.0)),
                 "snr": float(radio.get("last_snr", 0.0)),
                 "noise_floor": float(radio.get("noise_floor", 0.0)),
-                "cpu": 0.0,
-                "mem": 0.0,
+                "cpu": cpu,
+                "mem": mem,
             }
         )
         self._last_history_sample_at = now
@@ -907,7 +917,7 @@ class CompanionClient:
         self.sock = None
         self.recv_buf.clear()
         self.state.set_connected(False)
-        self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": int(time.time())})
+        self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": time.time()})
 
     def _connect(self) -> bool:
         if self.sock is not None:
@@ -919,8 +929,8 @@ class CompanionClient:
             self.state.set_connected(True)
             self._bootstrap()
             self.state.add_event("connected", {"host": self.host, "port": self.port})
-            self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": int(time.time())})
-            self.bus.publish({"type": "connected", "ts": int(time.time())})
+            self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": time.time()})
+            self.bus.publish({"type": "connected", "ts": time.time()})
             return True
         except OSError:
             self.sock = None
@@ -1301,7 +1311,7 @@ class CompanionClient:
         )
         _now = time.time()
         if payload_type in _IMMEDIATE_TYPES or (_now - self._last_payload_pub_at) >= 0.5:
-            self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": int(_now)})
+            self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": time.time()})
             self._last_payload_pub_at = _now
 
     def _recv(self) -> None:
@@ -1333,7 +1343,7 @@ class CompanionClient:
                 except Exception as _exc:
                     # Never let a single bad frame kill the companion thread.
                     self.state.add_event("error", {"message": f"frame handler: {_exc}"})
-                    self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": int(time.time())})
+                    self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": time.time()})
 
     def run(self) -> None:
         poll_counter = 0
@@ -1372,7 +1382,7 @@ class CompanionClient:
                     for msg_id in expired_ids:
                         self.state.mark_message_status(msg_id, "failed")
                     if expired_any:
-                        self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": now_ts})
+                        self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": time.time()})
                 # Fetch fresh stats every 2.5 s — same cadence as repeater (was % 40 = 10 s)
                 if poll_counter % 10 == 0:
                     self.send_cmd(bytes([CMD_GET_BATT_AND_STORAGE]))
@@ -1389,7 +1399,7 @@ class CompanionClient:
             # always refreshes all tabs — matching the repeater's guaranteed cadence.
             heartbeat += 1
             if heartbeat % 10 == 0:
-                self.bus.publish({"type": "state", "payload": self.state.snapshot_tick(), "ts": int(time.time())})
+                self.bus.publish({"type": "state", "payload": self.state.snapshot_tick(), "ts": time.time()})
             time.sleep(0.25)
 
     def stop(self) -> None:
@@ -1431,7 +1441,7 @@ class RepeaterClient:
         self.sock = None
         self.recv_buf.clear()
         self.state.set_connected(False)
-        self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": int(time.time())})
+        self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": time.time()})
 
     def _connect(self) -> bool:
         if self.sock is not None:
@@ -1442,8 +1452,8 @@ class RepeaterClient:
             self.sock = sock
             self.state.set_connected(True)
             self.state.add_event("connected", {"host": self.host, "port": self.port})
-            self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": int(time.time())})
-            self.bus.publish({"type": "connected", "ts": int(time.time())})
+            self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": time.time()})
+            self.bus.publish({"type": "connected", "ts": time.time()})
             self._logging_started = False
             return True
         except OSError:
@@ -1706,7 +1716,7 @@ class RepeaterClient:
                         self._close()
                         time.sleep(0.5)
                         continue
-                    self.bus.publish({"type": "state", "payload": self.state.snapshot_tick(), "ts": int(time.time())})
+                    self.bus.publish({"type": "state", "payload": self.state.snapshot_tick(), "ts": time.time()})
             except Exception as ex:
                 self.state.add_event("error", {"message": str(ex)})
                 self._close()
@@ -1774,20 +1784,23 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Sec-WebSocket-Accept", accept)
         self.end_headers()
 
+        # A client that vanished without closing must not hold this thread for minutes.
+        self.connection.settimeout(20.0)
         q = self.server.bus.subscribe()
         try:
-            init = {"type": "state", "payload": self.server.state.snapshot(), "ts": int(time.time())}
+            init = {"type": "state", "payload": self.server.state.snapshot(), "ts": time.time()}
             self._ws_send_json(init)
 
             while True:
                 try:
                     event = q.get(timeout=15.0)
                 except queue.Empty:
-                    event = {"type": "ping", "ts": int(time.time())}
+                    event = {"type": "ping", "ts": time.time()}
                 self._ws_send_json(event)
-        except (BrokenPipeError, ConnectionResetError):
+        except OSError:  # closed, reset or timed out
             pass
         finally:
+            self.close_connection = True
             self.server.bus.unsubscribe(q)
 
     def _ws_send_json(self, payload: dict[str, Any]) -> None:
@@ -1818,6 +1831,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         raw = p.read_bytes()
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-cache")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -1950,7 +1964,7 @@ class App:
         self.settings["auto_sync_time"] = bool(enabled)
         self._refresh_state_settings()
         self._save_settings()
-        self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": int(time.time())})
+        self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": time.time()})
 
     def _refresh_state_settings(self) -> None:
         merged = dict(self.settings)
@@ -2000,7 +2014,7 @@ class App:
             if len(self.state.messages) > max_messages:
                 self.state.messages = self.state.messages[-max_messages:]
         self._sync_message_store_stats()
-        self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": int(time.time())})
+        self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": time.time()})
         return max_messages
 
     def _sync_time_from_rpi(self, source: str = "auto") -> dict[str, Any]:
@@ -2020,7 +2034,7 @@ class App:
         if reply is not None:
             event_payload["reply"] = reply
         self.state.add_event("sync_time", event_payload)
-        self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": int(time.time())})
+        self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": time.time()})
         result = {"epoch": now, "source": source}
         if reply is not None:
             result["reply"] = reply
@@ -2035,7 +2049,7 @@ class App:
             info["pubkey"] = key
             info["public_key"] = key
             self.state.self_info = info
-        self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": int(time.time())})
+        self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": time.time()})
 
     def _apply_companion_private_key(self, key_hex: str) -> tuple[str, bool]:
         assert isinstance(self.client, CompanionClient)
@@ -2118,7 +2132,7 @@ class App:
         # Reset packet-log based statistics as well.
         self._clear_log_history()
         self.state.add_event("stats_reset", {"reason": reason})
-        self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": int(time.time())})
+        self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": time.time()})
 
     def _handle_device_uptime(self, uptime_secs: int) -> None:
         try:
@@ -2150,7 +2164,7 @@ class App:
                 pass
         with self.state._lock:
             self.state.events = []
-        self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": int(time.time())})
+        self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": time.time()})
 
     def _packet_log_watch_loop(self) -> None:
         partial_line = ""
@@ -2213,7 +2227,7 @@ class App:
                     partial_line = ""
 
                 if lines:
-                    self.bus.publish({"type": "rxlog_lines", "payload": {"lines": lines[-400:]}, "ts": int(time.time())})
+                    self.bus.publish({"type": "rxlog_lines", "payload": {"lines": lines[-400:]}, "ts": time.time()})
             except Exception:
                 time.sleep(1.0)
 
@@ -2417,7 +2431,7 @@ class App:
                     "text": text.decode("utf-8", errors="replace")[:60],
                 },
             )
-            self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": int(time.time())})
+            self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": time.time()})
             return {"channel": channel, "bytes": len(text)}
 
         if name == "send_direct_msg":
@@ -2459,7 +2473,7 @@ class App:
                     "text": text_raw.decode("utf-8", errors="replace")[:60],
                 },
             )
-            self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": int(time.time())})
+            self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": time.time()})
             return {"pubkey_prefix": pubkey_hex[:12], "bytes": len(text_raw)}
 
         if name == "contact_remove":
@@ -2482,7 +2496,7 @@ class App:
                 self.state.contacts.pop(target_hex, None)
             self.state.add_event("contact_remove", {"pubkey": target_hex})
             self.client.send_cmd(bytes([CMD_GET_CONTACTS]))
-            self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": int(time.time())})
+            self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": time.time()})
             return {"pubkey": target_hex, "queued": True}
 
         if name == "get_channels":
@@ -2531,7 +2545,7 @@ class App:
 
         if name == "refresh":
             self.client.refresh(full=True)
-            self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": int(time.time())})
+            self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": time.time()})
             return {"queued": True}
 
         if name == "advert":
@@ -2815,7 +2829,7 @@ class App:
 
             with self.state._lock:
                 self.state.regions = regions
-            self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": int(time.time())})
+            self.bus.publish({"type": "state", "payload": self.state.snapshot_event(), "ts": time.time()})
             return {"home": home, "regions": regions}
 
         if name == "set_mode":

@@ -260,7 +260,17 @@ void LinuxTcpSerialInterface::parseIncomingFrames(ClientState& client) {
       std::vector<uint8_t> payload(len);
       std::memcpy(payload.data(), client.recv_buffer.data() + 3, len);
       maybeUpdateClientIdentity(client, payload);
-      if (shouldAcceptInboundFrom(client)) {
+      // Read-only query commands are harmless and their replies are broadcast to all
+      // clients anyway, so accept them from non-owner clients too (keeps WebGUI alive
+      // while a phone app holds ownership).
+      const uint8_t cmd = payload[0];
+      const bool read_only_cmd =
+          cmd == 4  ||  // CMD_GET_CONTACTS
+          cmd == 5  ||  // CMD_GET_DEVICE_TIME
+          cmd == 20 ||  // CMD_GET_BATT_AND_STORAGE
+          cmd == 22 ||  // CMD_DEVICE_QUERY
+          cmd == 56;    // CMD_GET_STATS
+      if (read_only_cmd || shouldAcceptInboundFrom(client)) {
         inbound_frames.push_back(std::move(payload));
       }
     }

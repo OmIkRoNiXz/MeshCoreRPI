@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <cstdio>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -20,9 +22,16 @@
 namespace {
 constexpr uint16_t IRQ_TX_DONE = 0x0001;
 constexpr uint16_t IRQ_RX_DONE = 0x0002;
+constexpr uint16_t IRQ_PREAMBLE_DETECTED = 0x0004;
+constexpr uint16_t IRQ_HEADER_VALID = 0x0010;
+constexpr uint16_t IRQ_HEADER_ERR = 0x0020;
 constexpr uint16_t IRQ_CRC_ERR = 0x0040;
 constexpr uint16_t IRQ_TIMEOUT = 0x0200;
 constexpr uint16_t NUM_NOISE_FLOOR_SAMPLES = 64;
+constexpr int RX_RESTART_INTERVAL_MS = 30000;
+constexpr int RX_SETTLE_MS = 30;
+constexpr int AGC_LATCH_MS = 250;
+constexpr float AGC_LATCH_DB = 12.0f;
 constexpr int16_t DEFAULT_SAMPLING_THRESHOLD = 14;
 
 std::string gpioPath(int pin, const std::string& node) {
@@ -37,6 +46,10 @@ SX1262LinuxRadio::~SX1262LinuxRadio() {
   if (spi_fd >= 0) {
     close(spi_fd);
     spi_fd = -1;
+  }
+  if (busy_fd >= 0) {
+    close(busy_fd);
+    busy_fd = -1;
   }
 #endif
 }
@@ -57,6 +70,16 @@ int SX1262LinuxRadio::toSysfsPin(int pin) {
         std::ifstream base_file("/sys/class/gpio/" + name + "/base");
         int base = -1;
         if (!(base_file >> base)) continue;
+
+        // Prefer the SoC header pin controller (RPi 5: pinctrl-rp1, RPi 4/3: pinctrl-bcm*)
+        {
+          std::ifstream label_file("/sys/class/gpio/" + name + "/label");
+          std::string label;
+          if (label_file >> label && (label.rfind("pinctrl-", 0) == 0)) {
+            min_base = base;
+            break;
+          }
+        }
 
         if (base == 0) {
           min_base = 0;
@@ -161,6 +184,20 @@ void SX1262LinuxRadio::gpioWrite(int pin, int value) {
 int SX1262LinuxRadio::gpioRead(int pin) {
   if (pin < 0) return 0;
 
+#ifdef __linux__
+  // Keep the BUSY pin's sysfs fd open: it's polled on every SPI command.
+  if (pin == cfg.busy_pin) {
+    if (busy_fd < 0) {
+      busy_fd = ::open(gpioNodePath(pin, "value").c_str(), O_RDONLY);
+    }
+    if (busy_fd >= 0) {
+      char ch = '0';
+      if (::pread(busy_fd, &ch, 1, 0) == 1) return ch == '1' ? 1 : 0;
+      ::close(busy_fd);
+      busy_fd = -1;
+    }
+  }
+#endif
   std::ifstream v(gpioNodePath(pin, "value"));
   int out = 0;
   v >> out;
@@ -272,6 +309,30 @@ void SX1262LinuxRadio::sxSetSyncWord(uint16_t sync_word) {
 void SX1262LinuxRadio::sxSetDio2AsRfSwitchCtrl(bool enable) {
   uint8_t p = enable ? 0x01 : 0x00;
   spiCommand(0x9D, &p, 1);
+}
+
+void SX1262LinuxRadio::sxCalibrateImage(uint32_t freq_hz) {
+  // Image calibration band (SX1262 datasheet table 9-2).
+  uint8_t p[2] = {0xD7, 0xDB};  // 863-870 MHz default
+  const uint32_t mhz = freq_hz / 1000000u;
+  if (mhz >= 902 && mhz <= 928)      { p[0] = 0xE1; p[1] = 0xE9; }
+  else if (mhz >= 863 && mhz <= 870) { p[0] = 0xD7; p[1] = 0xDB; }
+  else if (mhz >= 779 && mhz <= 787) { p[0] = 0xC1; p[1] = 0xC5; }
+  else if (mhz >= 470 && mhz <= 510) { p[0] = 0x75; p[1] = 0x81; }
+  else if (mhz >= 430 && mhz <= 440) { p[0] = 0x6B; p[1] = 0x6F; }
+  spiCommand(0x98, p, 2);
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  waitBusyLow();
+}
+
+void SX1262LinuxRadio::sxSetRxBoostedGain(bool on) {
+  // Reg 0x08AC: 0x94 = power saving gain, 0x96 = boosted gain (~+2 dB sensitivity).
+  uint8_t p[3] = {0x08, 0xAC, static_cast<uint8_t>(on ? 0x96 : 0x94)};
+  spiCommand(0x0D, p, 3);
+  // Retain the boosted setting across warm starts (0x029F..0x02A1 per datasheet 9.6).
+  uint8_t r0[3] = {0x02, 0x9F, 0x01}; spiCommand(0x0D, r0, 3);
+  uint8_t r1[3] = {0x02, 0xA0, 0x08}; spiCommand(0x0D, r1, 3);
+  uint8_t r2[3] = {0x02, 0xA1, 0xAC}; spiCommand(0x0D, r2, 3);
 }
 
 void SX1262LinuxRadio::sxSetDio3AsTcxoCtrl(uint8_t voltage, uint32_t delay_us) {
@@ -389,9 +450,15 @@ void SX1262LinuxRadio::sxClearDeviceErrors() {
 }
 
 void SX1262LinuxRadio::sxSetRxContinuous() {
+  // Leave RX first: re-issuing SetRx while already receiving does not reset a latched AGC.
+  sxSetStandby();
+  // Explicit-header RX: always allow max payload (TX path sets it to the TX length).
+  sxSetPacketParams(255);
   uint8_t p[3] = {0xFF, 0xFF, 0xFF};
   spiCommand(0x82, p, 3);
   rx_mode = true;
+  rx_started_at = std::chrono::steady_clock::now();
+  rx_high_since = rx_started_at;
 }
 
 void SX1262LinuxRadio::sxSetTx() {
@@ -507,6 +574,13 @@ void SX1262LinuxRadio::begin() {
   }
 
   sxSetRegulatorMode(0x01);
+  // Full calibration is mandatory after enabling the TCXO (reset-time calibration ran without it).
+  {
+    uint8_t calib = 0x7F;  // RC64k, RC13M, PLL, ADC pulse, ADC bulk N/P, image
+    spiCommand(0x89, &calib, 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    waitBusyLow();
+  }
   sxClearDeviceErrors();
 
   sxSetPacketTypeLora();
@@ -514,12 +588,19 @@ void SX1262LinuxRadio::begin() {
   sxSetDio2AsRfSwitchCtrl(cfg.use_dio2_rf_switch);
   sxSetPaConfig();
   sxSetRfFrequency(cfg.frequency_hz);
+  sxCalibrateImage(cfg.frequency_hz);
+  // Boosted gain only without an external LNA. Behind the LNA of an E22-900M30S it latches the AGC
+  // every 1-2 s: RSSI reads about -76 dBm instead of -102 and almost nothing is received.
+  sxSetRxBoostedGain(cfg.rxen_pin < 0);
   sxSetTxParams(cfg.tx_power_dbm);
   sxSetModulation();
-  sxSetPacketParams(0);
-  sxSetBufferBase(0x00, 0x80);
-  sxSetDioIrqMask(static_cast<uint16_t>(IRQ_TX_DONE | IRQ_RX_DONE | IRQ_CRC_ERR | IRQ_TIMEOUT));
+  sxSetPacketParams(255);
+  sxSetBufferBase(0x00, 0x00);
+  sxSetDioIrqMask(static_cast<uint16_t>(IRQ_TX_DONE | IRQ_RX_DONE | IRQ_CRC_ERR | IRQ_TIMEOUT |
+                                        IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID | IRQ_HEADER_ERR));
   sxClearIrq();
+  if (cfg.txen_pin >= 0) gpioWrite(cfg.txen_pin, 0);
+  if (cfg.rxen_pin >= 0) gpioWrite(cfg.rxen_pin, 1);
   sxSetRxContinuous();
 
   noise_threshold = DEFAULT_SAMPLING_THRESHOLD;
@@ -545,9 +626,17 @@ void SX1262LinuxRadio::debugClearDeviceErrors() {
 
 int SX1262LinuxRadio::recvRaw(uint8_t* bytes, int sz) {
   const uint16_t irq = sxGetIrq();
+  if (irq != 0 && irq != last_dbg_irq) {
+    last_dbg_irq = irq;
+    if (std::getenv("RPI_RADIO_DEBUG") != nullptr) {
+      std::printf("radio-irq: 0x%04X\n", irq);
+    }
+  }
   if ((irq & IRQ_RX_DONE) == 0) {
     // Keep ambient noise estimate alive while idling in RX mode.
-    sxUpdateNoiseFloor(sxReadInstantRssi());
+    if (rxSettled()) {
+      sxUpdateNoiseFloor(sxReadInstantRssi());
+    }
 
     if ((irq & (IRQ_CRC_ERR | IRQ_TIMEOUT)) != 0) {
       recv_error_events++;
@@ -628,12 +717,64 @@ bool SX1262LinuxRadio::isInRecvMode() const {
 }
 
 bool SX1262LinuxRadio::isReceiving() {
-  return gpioRead(cfg.busy_pin) != 0;
+  // Listen-before-talk: BUSY pin only reflects SPI command state, not RF activity.
+  if (!isInRecvMode()) return false;
+  const uint16_t irq = sxGetIrq();
+  if ((irq & IRQ_RX_DONE) != 0) return true;  // packet waiting to be read
+  if ((irq & IRQ_HEADER_ERR) != 0) {
+    // False preamble / corrupted header: drop stale flags so we don't block TX forever.
+    preamble_seen_at = {};
+    resetAGC();
+    return false;
+  }
+  if ((irq & (IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID)) != 0) {
+    const auto now = std::chrono::steady_clock::now();
+    if (preamble_seen_at == std::chrono::steady_clock::time_point{}) {
+      preamble_seen_at = now;
+    } else if (now - preamble_seen_at > std::chrono::milliseconds(static_cast<int>(getEstAirtimeFor(255)) + 500)) {
+      // Preamble flag stuck longer than the longest possible packet: false detect, clear it.
+      preamble_seen_at = {};
+      resetAGC();
+      return false;
+    }
+    return true;
+  }
+  preamble_seen_at = {};
+  // Channel activity check: instantaneous RSSI clearly above the noise floor.
+  const float rssi = sxReadInstantRssi();
+  return rssi > noise_floor + static_cast<float>(noise_threshold);
+}
+
+bool SX1262LinuxRadio::rxSettled() const {
+  // Right after SetRx the chip reports a meaningless RSSI (about -125 dBm).
+  return std::chrono::steady_clock::now() - rx_started_at > std::chrono::milliseconds(RX_SETTLE_MS);
 }
 
 void SX1262LinuxRadio::loop() {
-  if (!isInRecvMode()) {
+  if (!isInRecvMode() || !rxSettled()) {
     return;
+  }
+
+  // AGC watchdog. A latched AGC shows as a jump of the idle RSSI that never ends; restarting RX
+  // clears it. The baseline creeps up, so that real, lasting noise is accepted after a while.
+  const auto now = std::chrono::steady_clock::now();
+  if ((sxGetIrq() & (IRQ_RX_DONE | IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID)) == 0) {
+    const float level = sxReadInstantRssi();
+    rx_baseline = std::min(level, rx_baseline + 0.002f);
+    if (level < rx_baseline + AGC_LATCH_DB) {
+      rx_high_since = now;
+    }
+    const bool latched = now - rx_high_since > std::chrono::milliseconds(AGC_LATCH_MS);
+    if (latched && ++agc_latch_resets % 100 == 1 && std::getenv("RPI_RADIO_DEBUG") != nullptr) {
+      std::printf("agc-latch resets: %u (level %.0f, baseline %.0f)\n", agc_latch_resets, level, rx_baseline);
+    }
+    if (latched ||
+        now - rx_started_at > std::chrono::milliseconds(RX_RESTART_INTERVAL_MS)) {
+      resetAGC();
+      return;
+    }
+  } else {
+    rx_high_since = now;
   }
 
   if (floor_samples >= NUM_NOISE_FLOOR_SAMPLES) {
